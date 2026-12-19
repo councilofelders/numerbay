@@ -95,3 +95,75 @@ def test_validate_round_open_rejects_other_round(monkeypatch) -> None:
 
     with pytest.raises(HTTPException):
         numerai.validate_round_open(12, 1397)
+
+
+def test_get_numerai_model_profile_returns_empty_dict_when_null(monkeypatch) -> None:
+    class NullProfileAPI:
+        def raw_query(self, query, variables=None, authorization=False):
+            return {"data": {"v3UserProfile": None, "v2SignalsProfile": None}}
+
+    monkeypatch.setattr(numerai, "NumerAPI", NullProfileAPI)
+
+    assert numerai.get_numerai_model_profile(8, "missing_model") == {}
+    assert numerai.get_numerai_model_profile(11, "missing_signals") == {}
+
+
+@pytest.mark.parametrize(
+    "payload,exc", [({}, KeyError), ({"data": None}, AttributeError)]
+)
+def test_get_numerai_model_profile_raises_on_transient_errors(
+    monkeypatch, payload, exc
+) -> None:
+    class TransientErrorAPI:
+        def raw_query(self, query, variables=None, authorization=False):
+            return payload
+
+    monkeypatch.setattr(numerai, "NumerAPI", TransientErrorAPI)
+
+    with pytest.raises(exc):
+        numerai.get_numerai_model_profile(8, "any_model")
+
+
+def test_update_model_skips_missing_profiles_without_raising(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app import crud
+
+    fake_db = SimpleNamespace(
+        query=lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("should not query DB when no model profiles returned")
+        )
+    )
+    monkeypatch.setattr(
+        crud.model,
+        "get_multi_by_owner",
+        lambda db, owner_id: [
+            SimpleNamespace(id="m1", name="gone_model", tournament=8)
+        ],
+    )
+    monkeypatch.setattr(
+        numerai, "get_numerai_model_profile", lambda tournament, model_name: {}
+    )
+
+    result = crud.model.update_model_unauthenticated(
+        fake_db, {"id": 1, "username": "slaxzer"}
+    )
+    assert result == "slaxzer"
+
+    monkeypatch.setattr(
+        numerai,
+        "get_numerai_models",
+        lambda public_id, secret_key: [
+            {"id": "m1", "name": "gone_model", "tournament": 8}
+        ],
+    )
+    result = crud.model.update_model(
+        fake_db,
+        {
+            "id": 1,
+            "username": "slaxzer",
+            "numerai_api_key_public_id": "pub",
+            "numerai_api_key_secret": "sec",
+        },
+    )
+    assert result == "slaxzer"

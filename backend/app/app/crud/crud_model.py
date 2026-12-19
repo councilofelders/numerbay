@@ -73,6 +73,10 @@ class CRUDModel(CRUDBase[Model, ModelCreate, ModelUpdate]):
                     if "NoneType" in str(e):
                         print(f"Skip update for model {numerai_model.name}")
                         continue
+                    raise
+                if not model_profile:
+                    print(f"Skip update for model {numerai_model.name}")
+                    continue
 
                 db_models[numerai_model.id] = models.Model(  # type: ignore
                     id=numerai_model.id,
@@ -95,6 +99,9 @@ class CRUDModel(CRUDBase[Model, ModelCreate, ModelUpdate]):
                     latest_returns=(model_profile.get("latestReturns", {}) or {}),
                     round_model_performances=[],
                 )
+
+            if not db_models:
+                return user_json["username"]
 
             for db_model in (
                 db.query(models.Model)
@@ -191,6 +198,9 @@ class CRUDModel(CRUDBase[Model, ModelCreate, ModelUpdate]):
                     tournament=int(numerai_model["tournament"]),
                     model_name=numerai_model["name"],
                 )
+                if not model_profile:
+                    print(f"Skip update for model {numerai_model['name']}")
+                    continue
 
                 db_models[numerai_model["id"]] = models.Model(  # type: ignore
                     id=numerai_model["id"],
@@ -213,6 +223,9 @@ class CRUDModel(CRUDBase[Model, ModelCreate, ModelUpdate]):
                     latest_returns=(model_profile.get("latestReturns", {}) or {}),
                     round_model_performances=[],
                 )
+
+            if not db_models:
+                return user_json["username"]
 
             for db_model in (
                 db.query(models.Model)

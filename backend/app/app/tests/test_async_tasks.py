@@ -259,7 +259,7 @@ def test_run_batch_update_numerai_models_fans_out_with_stagger(monkeypatch) -> N
 
     assert calls == [
         (1, 10, 0),
-        (2, 10, 0),
+        (2, 10, 2),
     ]
 
 
@@ -300,7 +300,7 @@ def test_run_update_active_round_on_round_open_seeds_submissions(monkeypatch) ->
     fake_db = SimpleNamespace(
         add=lambda obj: None,
         flush=lambda: None,
-        commit=lambda: None,
+        commit=lambda: calls.append(("commit", None)),
     )
 
     from app import crud
@@ -347,7 +347,8 @@ def test_run_update_active_round_on_round_open_seeds_submissions(monkeypatch) ->
         kwargs={"schedule_slot": "202604050901"},
     )
 
-    assert calls[:2] == [
+    assert calls[:3] == [
+        ("commit", None),
         ("enqueue-submissions", None),
         ("on-round-open", fake_db),
     ]
@@ -369,7 +370,7 @@ def test_run_update_active_round_catches_up_unprocessed_open_round(
     fake_db = SimpleNamespace(
         add=lambda obj: None,
         flush=lambda: None,
-        commit=lambda: None,
+        commit=lambda: calls.append(("commit", None)),
     )
 
     from app import crud
@@ -416,7 +417,8 @@ def test_run_update_active_round_catches_up_unprocessed_open_round(
         kwargs={"schedule_slot": "202604050901"},
     )
 
-    assert calls[:2] == [
+    assert calls[:3] == [
+        ("commit", None),
         ("enqueue-submissions", None),
         ("on-round-open", fake_db),
     ]
@@ -820,3 +822,263 @@ def test_missed_upload_and_reminder_templates_render(monkeypatch) -> None:
         "Staking Deadline (UTC)" in rendered[2]
         and "2026-11-20 13:05 UTC" in rendered[2]
     )
+
+
+def _run_submission_check(
+    monkeypatch,
+    *,
+    active_round=1421,
+    selling_round=1421,
+    rollover=False,
+    retry=True,
+    artifacts=(),
+    blob_exists=False,
+    **order_kw,
+):
+    requeued, uploaded = [], []
+    from app import crud
+    from app.api import deps
+    from app.db import session
+
+    order = SimpleNamespace(
+        **{
+            "id": 3367,
+            "product_id": 10,
+            "state": "confirmed",
+            "rounds": [1421],
+            "submit_model_id": "live-model",
+            "buyer_public_key": None,
+            "submit_state": None,
+            "last_submit_round": None,
+            "buyer_id": 99,
+            **order_kw,
+        }
+    )
+    monkeypatch.setattr(
+        session, "SessionLocal", lambda: SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        crud.globals,
+        "get_singleton",
+        lambda db: SimpleNamespace(
+            active_round=active_round,
+            selling_round=selling_round,
+            is_doing_round_rollover=rollover,
+        ),
+    )
+    monkeypatch.setattr(crud.order, "get", lambda db, id: order)
+    monkeypatch.setattr(
+        crud.product,
+        "get",
+        lambda db, id: SimpleNamespace(id=10, model=SimpleNamespace(tournament=12)),
+    )
+    monkeypatch.setattr(
+        crud.artifact,
+        "get_multi_by_product_round",
+        lambda db, product, round_tournament: list(artifacts),
+    )
+    monkeypatch.setattr(
+        deps,
+        "get_gcs_bucket",
+        lambda: SimpleNamespace(
+            blob=lambda name: SimpleNamespace(exists=lambda: blob_exists)
+        ),
+    )
+    monkeypatch.setattr(
+        async_tasks,
+        "enqueue_check_numerai_submission",
+        lambda order_json, retry=True, delay_seconds=None: requeued.append(
+            (order_json["id"], delay_seconds)
+        ),
+    )
+    monkeypatch.setattr(
+        async_tasks, "enqueue_upload_numerai_artifact", lambda **kw: uploaded.append(kw)
+    )
+    async_tasks._run_check_numerai_submission({"id": 3367}, retry=retry)
+    return requeued, uploaded
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"rounds": [1397, 1398]},
+        {"buyer_public_key": "pub-key"},
+        {"active_round": 1420},
+        {"rollover": True, "artifacts": [SimpleNamespace(object_name="p.csv")]},
+        {
+            "submit_state": "completed",
+            "last_submit_round": 1421,
+            "artifacts": [SimpleNamespace(object_name="p.csv")],
+            "blob_exists": True,
+        },
+    ],
+)
+def test_run_check_numerai_submission_stops_when_inactive(monkeypatch, case) -> None:
+    requeued, uploaded = _run_submission_check(monkeypatch, **case)
+    assert requeued == [] and uploaded == []
+
+
+def test_run_check_numerai_submission_requeues_and_uploads(monkeypatch) -> None:
+    requeued, uploaded = _run_submission_check(monkeypatch)
+    assert requeued == [
+        (3367, async_tasks.settings.ARTIFACT_SUBMISSION_POLL_FREQUENCY_SECONDS)
+    ]
+    assert uploaded == []
+
+    # Manual resubmit (retry=False) works even between Classic rounds (e.g. Crypto window)
+    # and when already marked completed.
+    requeued, uploaded = _run_submission_check(
+        monkeypatch,
+        active_round=1420,
+        retry=False,
+        submit_state="completed",
+        last_submit_round=1421,
+        artifacts=[SimpleNamespace(object_name="preds.csv")],
+        blob_exists=True,
+    )
+    assert requeued == []
+    assert uploaded == [
+        {
+            "order_id": 3367,
+            "object_name": "preds.csv",
+            "model_id": "live-model",
+            "buyer_id": 99,
+            "tournament": 12,
+            "version": 1,
+        }
+    ]
+
+
+def test_run_update_numerai_model_reuses_prefetched_api_data(monkeypatch) -> None:
+    api_calls, unauth = [], []
+    from app import crud, utils
+    from app.api.dependencies import numerai
+    from app.db import session
+
+    monkeypatch.setattr(session, "run_with_db_session", lambda fn: fn("db"))
+    monkeypatch.setattr(
+        crud.user, "get", lambda db, id: SimpleNamespace(id=id, username="slaxzer")
+    )
+    monkeypatch.setattr(
+        utils,
+        "encode_user_for_numerai",
+        lambda u: {"id": u.id, "username": u.username},
+    )
+    monkeypatch.setattr(
+        numerai,
+        "get_numerai_api_info",
+        lambda uj: api_calls.append(uj["username"])
+        or {"success": False, "message": "expired", "data": None},
+    )
+    monkeypatch.setattr(
+        crud.user,
+        "update_numerai_api",
+        lambda db, uj: {"success": False, "message": uj["_api_data"]["message"]},
+    )
+    monkeypatch.setattr(
+        crud.model,
+        "update_model_unauthenticated",
+        lambda db, uj: unauth.append(uj["username"]) or uj["username"],
+    )
+
+    async_tasks._run_update_numerai_model(user_id=42, retries=3)
+    assert api_calls == ["slaxzer"] and unauth == ["slaxzer"]
+
+
+def test_run_batch_update_numerai_model_scores_staggers_fanout(monkeypatch) -> None:
+    calls = []
+    from app import crud
+    from app.api.dependencies import numerai
+    from app.db import session
+
+    monkeypatch.setattr(
+        numerai,
+        "get_numerai_pipeline_status",
+        lambda tournament: {"isScoringDay": True, "resolvedAt": "2026-12-15T13:05:00Z"},
+    )
+    monkeypatch.setattr(
+        crud.user,
+        "search",
+        lambda db, filters, limit=None: {
+            "data": [SimpleNamespace(id=10), SimpleNamespace(id=20)]
+        },
+    )
+    monkeypatch.setattr(session, "run_with_db_session", lambda fn: fn(None))
+    monkeypatch.setattr(
+        async_tasks,
+        "enqueue_update_numerai_model",
+        lambda user_id, retries=0, delay_seconds=None: calls.append(
+            (user_id, retries, delay_seconds)
+        ),
+    )
+
+    async_tasks._run_batch_update_numerai_model_scores(retries=3)
+    assert calls == [(10, 10, 60), (20, 10, 62)]
+
+
+def test_run_update_active_round_resets_open_marker_on_side_effect_error(
+    monkeypatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    site_globals = SimpleNamespace(
+        active_round=1238, selling_round=1239, last_round_open_processed=None
+    )
+    events = []
+
+    class FakeQuery:
+        def filter(self, *args):
+            return self
+
+        def update(self, values, synchronize_session=False):
+            events.append(("reset", values))
+            site_globals.last_round_open_processed = values["last_round_open_processed"]
+            return 1
+
+    fake_db = SimpleNamespace(
+        add=lambda obj: None,
+        commit=lambda: events.append(
+            ("commit", site_globals.last_round_open_processed)
+        ),
+        rollback=lambda: events.append(("rollback", None)),
+        query=lambda model: FakeQuery(),
+    )
+
+    from app import crud
+    from app.api.dependencies import numerai
+    from app.db import session
+
+    monkeypatch.setattr(
+        numerai,
+        "get_numerai_active_round",
+        lambda: {
+            "openTime": (now - timedelta(minutes=30))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "closeStakingTime": (now + timedelta(minutes=30))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "number": 1239,
+        },
+    )
+    monkeypatch.setattr(session, "run_with_db_session", lambda fn: fn(fake_db))
+    monkeypatch.setattr(crud.globals, "get_singleton", lambda db: site_globals)
+    monkeypatch.setattr(
+        async_tasks, "_get_locked_globals", lambda db, globals_model: site_globals
+    )
+    monkeypatch.setattr(
+        async_tasks,
+        "enqueue_batch_submit_numerai_models",
+        lambda: (_ for _ in ()).throw(RuntimeError("cloud tasks 503")),
+    )
+
+    with pytest.raises(RuntimeError, match="cloud tasks 503"):
+        async_tasks.run_async_task(async_tasks.TASK_UPDATE_ACTIVE_ROUND)
+
+    assert events == [
+        ("commit", 1239),
+        ("rollback", None),
+        ("reset", {"last_round_open_processed": None}),
+        ("commit", None),
+    ]
+    assert site_globals.active_round == 1239
+    assert site_globals.last_round_open_processed is None

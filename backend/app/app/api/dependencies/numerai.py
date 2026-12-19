@@ -153,10 +153,10 @@ def get_numerai_model_profile(tournament: int, model_name: str) -> Any:
     data = api.raw_query(query, arguments)["data"]
 
     return (
-        data.get("v3UserProfile", {})
+        data.get("v3UserProfile")
         if tournament in [8, 12]
-        else data.get("v2SignalsProfile", {})
-    )
+        else data.get("v2SignalsProfile")
+    ) or {}
 
 
 def get_numerai_round_model_performance_v2(

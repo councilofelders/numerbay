@@ -471,7 +471,9 @@ def _run_update_numerai_model(
         user_json_copy["_api_data"] = api_result
 
         def update_user_and_models(db):
-            user_has_valid_numerai_api = crud.user.update_numerai_api(db, user_json)
+            user_has_valid_numerai_api = crud.user.update_numerai_api(
+                db, user_json_copy
+            )
 
             updated_username = None
             if user_has_valid_numerai_api["success"]:
@@ -519,7 +521,7 @@ def _run_batch_update_numerai_models() -> None:
         enqueue_update_numerai_model(
             user.id,
             retries=10,
-            delay_seconds=i // 5,
+            delay_seconds=i * 2,
         )
     return None
 
@@ -549,7 +551,7 @@ def _run_batch_update_numerai_model_scores(retries: int = 0) -> None:
                     enqueue_update_numerai_model(
                         user.id,
                         retries=10,
-                        delay_seconds=60 + i // 5,
+                        delay_seconds=60 + i * 2,
                     )
             else:
                 print(
@@ -639,17 +641,23 @@ def _run_update_active_round(schedule_slot: Optional[str] = None) -> None:
 
             locked_globals.active_round = active_round_number  # type: ignore
             locked_globals.selling_round = active_round_number  # type: ignore
-            db.add(locked_globals)
-            db.flush()
-
-            enqueue_batch_submit_numerai_models()
-            on_round_open(db)
-
             locked_globals.last_round_open_processed = (  # type: ignore
                 active_round_number
             )
             db.add(locked_globals)
             db.commit()
+
+            try:
+                enqueue_batch_submit_numerai_models()
+                on_round_open(db)
+            except Exception:
+                db.rollback()
+                db.query(crud.globals.model).filter(
+                    crud.globals.model.id == 0,
+                    crud.globals.model.last_round_open_processed == active_round_number,
+                ).update({"last_round_open_processed": None}, synchronize_session=False)
+                db.commit()
+                raise
             return True
 
         run_with_db_session(process_round_open)
@@ -1025,9 +1033,12 @@ def _get_pending_submission_orders_json() -> List[Dict[str, Any]]:
     from app.db.session import run_with_db_session
 
     def get_pending_submission_orders_json(db):
+        site_globals = crud.globals.get_singleton(db)
+        if site_globals is None or site_globals.selling_round is None:
+            return []
         orders = crud.order.get_pending_submission_orders(
             db,
-            round_order=crud.globals.update_singleton(db).selling_round,
+            round_order=site_globals.selling_round,
         )
         return [jsonable_encoder(order) for order in orders]
 
@@ -1071,45 +1082,62 @@ def _run_check_numerai_submission(
         order_id = order_json["id"]
         print(f"Checking artifact submission for order [{order_id}]")
 
-        product = crud.product.get(db=db, id=order_json["product_id"])
-        site_globals = crud.globals.update_singleton(db)
+        site_globals = crud.globals.get_singleton(db)
+        if site_globals is None or site_globals.selling_round is None:
+            return None
         selling_round = site_globals.selling_round  # type: ignore
+
+        order = crud.order.get(db=db, id=order_id)
+        if (
+            order is None
+            or order.state != "confirmed"
+            or not order.submit_model_id
+            or order.buyer_public_key is not None
+            or selling_round not in (order.rounds or [])
+        ):
+            print(
+                f"Stopping submission check for order [{order_id}]: "
+                f"not active for round {selling_round}"
+            )
+            return None
+
+        if (
+            retry
+            and order.submit_state == "completed"
+            and order.last_submit_round == selling_round
+        ):
+            return None
+
+        product = crud.product.get(db=db, id=order.product_id)
+        if product is None or product.model is None:
+            return None
 
         artifacts = crud.artifact.get_multi_by_product_round(
             db, product=product, round_tournament=selling_round  # type: ignore[arg-type]
         )
-
         csv_artifacts = [
             artifact
             for artifact in artifacts or []
             if artifact.object_name and artifact.object_name.endswith(".csv")
         ]
-        if not csv_artifacts:
-            if site_globals.is_doing_round_rollover:
-                print(
-                    f"Submission for order [{order_id}] interrupted due to round closing"
-                )
-                return None
-            if retry:
-                print(
-                    f"No csv artifact for order [{order_id}], "
-                    f"trying again in {settings.ARTIFACT_SUBMISSION_POLL_FREQUENCY_SECONDS}s"
-                )
-                enqueue_check_numerai_submission(
-                    order_json,
-                    delay_seconds=settings.ARTIFACT_SUBMISSION_POLL_FREQUENCY_SECONDS,
-                )
-            else:
-                print(f"No csv artifact for order [{order_id}]")
-            return None
 
-        csv_artifact = csv_artifacts[-1]
-        bucket = deps.get_gcs_bucket()
-        blob = bucket.blob(csv_artifact.object_name)  # type: ignore[arg-type]
-        if not blob.exists():
-            if retry:
+        missing_reason = None
+        if not csv_artifacts:
+            missing_reason = f"No csv artifact for order [{order_id}]"
+        else:
+            csv_artifact = csv_artifacts[-1]
+            blob = deps.get_gcs_bucket().blob(csv_artifact.object_name)  # type: ignore[arg-type]
+            if not blob.exists():
+                missing_reason = f"Csv artifact for order [{order_id}] not yet uploaded"
+
+        if missing_reason is not None:
+            if (
+                retry
+                and not site_globals.is_doing_round_rollover
+                and site_globals.active_round == selling_round
+            ):
                 print(
-                    f"Csv artifact for order [{order_id}] not yet uploaded, "
+                    f"{missing_reason}, "
                     f"trying again in {settings.ARTIFACT_SUBMISSION_POLL_FREQUENCY_SECONDS}s"
                 )
                 enqueue_check_numerai_submission(
@@ -1117,15 +1145,15 @@ def _run_check_numerai_submission(
                     delay_seconds=settings.ARTIFACT_SUBMISSION_POLL_FREQUENCY_SECONDS,
                 )
             else:
-                print(f"Csv artifact for order [{order_id}] not yet uploaded")
+                print(missing_reason)
             return None
 
         print(f"Uploading csv artifact {csv_artifact.object_name} for order {order_id}")
         enqueue_upload_numerai_artifact(
             order_id=order_id,
             object_name=csv_artifact.object_name,  # type: ignore[arg-type]
-            model_id=order_json["submit_model_id"],
-            buyer_id=order_json["buyer_id"],
+            model_id=order.submit_model_id,
+            buyer_id=order.buyer_id,
             tournament=product.model.tournament,  # type: ignore[union-attr]
             version=1,
         )

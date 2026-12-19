@@ -85,6 +85,7 @@ class CRUDOrder(CRUDBase[Order, OrderCreate, OrderUpdate]):
                 self.model.submit_state != "completed",
             ),
             self.model.submit_model_id.is_not(None),  # type: ignore
+            self.model.buyer_public_key.is_(None),  # type: ignore
         ]
         query_filter = functools.reduce(and_, query_filters)
         orders = db.query(self.model).filter(query_filter).all()
